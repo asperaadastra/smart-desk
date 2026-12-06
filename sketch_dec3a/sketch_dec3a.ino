@@ -45,7 +45,7 @@ const bool BUZZER_LOW_TRIGGER = false; // 3-pin module that beeps when S is LOW 
                                        // and goes quiet on arrival) -> set true
 
 // ===================== MOTION =====================
-float STEPS_PER_MM = 5.0;                 // CALIBRATE (see bottom of file)
+float STEPS_PER_MM = 2.75;                // calibrated with the 5 cm square test
 const float TRAVEL_X_MM = 160.0;          // must match GANTRY_TRAVEL_MM in smart_desk.py
 const float TRAVEL_Y_MM = 160.0;
 // Speed (bigger number = slower). Steppers are stronger at low speed.
