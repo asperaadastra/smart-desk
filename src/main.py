@@ -41,7 +41,7 @@ PRINT_TRAFFIC = True             # print every TX/RX line in the terminal
 # WORKSPACE_MM = distance between the INNER corners of the markers (the corner of each
 # marker pointing to the middle of the desk). MEASURE IT on the real desk.
 CORNER_MODE = "aruco"            # "aruco" = printed markers, "squares" = 4 black squares
-WORKSPACE_MM = (142, 142)        # (width, height) = charger reach  <-- MEASURE between inner marker corners
+WORKSPACE_MM = (270, 270)        # inner-corner distance: 300 mm box - 2 x 15 mm markers  <-- MEASURE
 MARKER_IDS = (0, 1, 2, 3)
 _aruco_params = cv2.aruco.DetectorParameters()
 _aruco_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -58,11 +58,11 @@ SQ_DARK_MAX = 100                # pixels darker than this can be "black"
 SQ_MAX_SIZE_RATIO = 4.0          # the 4 squares must be about the same size
 
 # =================== GANTRY ===================
-# Charger reach = the cropped area: gantry (0,0) is the top-left inner marker corner and
-# the travel is the whole workspace. Put the markers so their inner corners mark the
-# corners the charger can actually reach (142 x 142 mm on our gantry).
-GANTRY_TRAVEL_MM = WORKSPACE_MM
-GANTRY_ORIGIN_MM = (0, 0)
+# The charger can reach a 160 x 160 mm square in the MIDDLE of the marker box.
+# Gantry (0,0) = top-left corner of that square (as the camera sees it).
+GANTRY_TRAVEL_MM = (160, 160)
+GANTRY_ORIGIN_MM = ((WORKSPACE_MM[0] - GANTRY_TRAVEL_MM[0]) / 2,
+                    (WORKSPACE_MM[1] - GANTRY_TRAVEL_MM[1]) / 2)
 GANTRY_FLIP_X = False
 GANTRY_FLIP_Y = False
 STABLE_SEC = 1.0                 # object must stay still this long ...
