@@ -27,7 +27,7 @@ CAMERA_SKIP = ("facetime", "iphone", "droidcam", "desk view", "continuity", "obs
 CAMERA_RES = (1280, 720)         # asked from the webcam; it falls back if it can't
 
 # =================== ESP32 LINK ===================
-LINK = "serial"                  # "serial" (USB cable) or "wifi" (UDP)
+LINK = "wifi"                    # "wifi" (ESP32 network "SmartDesk") or "serial" (USB cable)
 ESP_IP = "192.168.4.1"           # Wi-Fi: ESP32's own network "SmartDesk" uses 192.168.4.1
 ESP_PORT = 4210
 SERIAL_PORT = None               # None = auto-find the ESP32 USB port
@@ -43,11 +43,11 @@ PRINT_TRAFFIC = True             # print every TX/RX line in the terminal
 CORNER_MODE = "aruco"            # "aruco" = printed markers, "squares" = 4 black squares
 # Real gantry limits, measured with smart_desk_limits.ino. The charger can NEVER go past these.
 GANTRY_TRAVEL_MM = (104.4, 105.8)
-# True  = markers placed on the 4 reach corners (inner corner right above the charger
-#         at 0,0 / max,0 / max,max / 0,max)  -> camera crop = charger reach exactly
-# False = markers in the corners of the 30 cm box, reach area assumed centered inside it
-MARKERS_ON_REACH_CORNERS = True
-WORKSPACE_MM = GANTRY_TRAVEL_MM if MARKERS_ON_REACH_CORNERS else (270, 270)
+# Distance between the INNER marker corners: (left-right, top-bottom) as the camera sees it.
+WORKSPACE_MM = (205, 200)        # <-- 20.5 x 20 cm marker box
+# Where the charger's HOME position (gantry 0,0) is, in mm from the top-left inner marker
+# corner. None = the reach area is centered in the marker box.
+REACH_ORIGIN_MM = None           # e.g. (48, 46) if you measure it
 MARKER_IDS = (0, 1, 2, 3)
 _aruco_params = cv2.aruco.DetectorParameters()
 _aruco_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -65,7 +65,7 @@ SQ_MAX_SIZE_RATIO = 4.0          # the 4 squares must be about the same size
 
 # =================== GANTRY ===================
 # Gantry (0,0) in workspace mm (top-left of the reach area as the camera sees it).
-GANTRY_ORIGIN_MM = ((0, 0) if MARKERS_ON_REACH_CORNERS else
+GANTRY_ORIGIN_MM = (REACH_ORIGIN_MM if REACH_ORIGIN_MM is not None else
                     ((WORKSPACE_MM[0] - GANTRY_TRAVEL_MM[0]) / 2,
                      (WORKSPACE_MM[1] - GANTRY_TRAVEL_MM[1]) / 2))
 GANTRY_FLIP_X = False
@@ -363,7 +363,11 @@ def capture_background(cam, M, n=30, timeout=10):
     return acc / got
 
 
+REJECTED = []                         # blobs thrown away last frame (shown in tile 6)
+
+
 def detect(warp, bg_lab):
+    REJECTED.clear()
     L, a, b = cv2.split(to_lab(warp))
     Lb, ab, bb = cv2.split(bg_lab)
 
@@ -395,9 +399,12 @@ def detect(warp, bg_lab):
             area_px = cv2.contourArea(c)
             area_mm2 = area_px * MM_PER_PX ** 2
             if area_mm2 < MIN_OBJECT_MM2:
+                if area_mm2 > 150:
+                    REJECTED.append((c, f"too small {area_mm2:.0f} mm2"))
                 continue
             hull = cv2.contourArea(cv2.convexHull(c))
             if hull == 0 or area_px / hull < MIN_SOLIDITY:
+                REJECTED.append((c, f"bad shape {area_px / max(hull, 1):.2f}"))
                 continue
             (cx, cy), size, angle = cv2.minAreaRect(c)
             gx, gy, reach = ws_to_gantry(cx * MM_PER_PX, cy * MM_PER_PX)
@@ -528,6 +535,10 @@ def main():
                 draw_travel_area(result)
                 if bg is not None:
                     vis, objs = detect(warp, bg)
+                    for c, why in REJECTED:             # show WHY a blob was ignored
+                        cv2.drawContours(result, [c], -1, (128, 128, 128), 2)
+                        x, y, _, _ = cv2.boundingRect(c)
+                        cv2.putText(result, why, (x, max(y - 8, 20)), FONT, 0.6, (128, 128, 128), 2)
                     change_t = vis
                     for o in objs:
                         color = (0, 255, 0) if o["label"] == "iPhone" else (255, 128, 0)
