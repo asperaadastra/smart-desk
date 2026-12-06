@@ -1,12 +1,12 @@
 """
 Smart Desk - vision + IoT link
-  camera (DroidCam stream) -> find workspace (4 ArUco markers, or 4 black squares) -> detect object
-  -> send target to Arduino (Wi-Fi UDP or USB serial) 5x per second
+  camera (USB webcam) -> find workspace (4 ArUco markers, or 4 black squares) -> detect object
+  -> send target to the ESP32-S3 (USB serial or Wi-Fi UDP) 5x per second
   -> show every message sent/received in the window (tile 4) and the terminal.
 
 Keys (click the window first):
   b = lock workspace + capture empty-desk background     r = reset
-  h = tell Arduino "carriage is at home (0,0) now"         s = stop + pause sending targets
+  h = tell ESP32 "carriage is at home (0,0) now"           s = stop + pause sending targets
   1-4 = manual test targets (calibration)                  a = back to auto mode
   q / Esc = quit
 """
@@ -20,15 +20,19 @@ import cv2
 import numpy as np
 
 # =================== CAMERA ===================
-CAMERA_URL = "http://165.246.175.9:4747/video"    # <-- IP from the DroidCam app
+# "auto" = first USB webcam (skips the MacBook camera, iPhone/Continuity and DroidCam)
+# or a number (0, 1, 2 ... as listed at startup), or a URL string for DroidCam.
+CAMERA_SOURCE = "auto"
+CAMERA_SKIP = ("facetime", "iphone", "droidcam", "desk view", "continuity", "obs", "camo")
+CAMERA_RES = (1280, 720)         # asked from the webcam; it falls back if it can't
 
-# =================== ARDUINO LINK ===================
+# =================== ESP32 LINK ===================
 LINK = "serial"                  # "serial" (USB cable) or "wifi" (UDP)
-ARDUINO_IP = "192.168.x.x"       # <-- printed in the Arduino Serial Monitor at startup
-ARDUINO_PORT = 4210
-SERIAL_PORT = None               # None = auto-find /dev/cu.usbmodem*
+ESP_IP = "192.168.4.1"           # Wi-Fi: ESP32's own network "SmartDesk" uses 192.168.4.1
+ESP_PORT = 4210
+SERIAL_PORT = None               # None = auto-find the ESP32 USB port
 SERIAL_BAUD = 115200
-SEND_HZ = 5                      # how often we send to the Arduino
+SEND_HZ = 5                      # how often we send to the ESP32
 PRINT_TRAFFIC = True             # print every TX/RX line in the terminal
 
 # =================== WORKSPACE ===================
@@ -82,11 +86,41 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
 # ------------------------------------------------------------------ camera
+def list_cameras():
+    """Camera names in the same order OpenCV numbers them on macOS."""
+    try:
+        import AVFoundation
+        devs = AVFoundation.AVCaptureDevice.devicesWithMediaType_(AVFoundation.AVMediaTypeVideo)
+        return [str(d.localizedName()) for d in devs]
+    except Exception:
+        return []
+
+
+def pick_camera():
+    if CAMERA_SOURCE != "auto":
+        print(f"Camera: {CAMERA_SOURCE}")
+        return CAMERA_SOURCE
+    names = list_cameras()
+    for i, n in enumerate(names):
+        print(f"  camera [{i}] {n}")
+    for i, n in enumerate(names):
+        if not any(k in n.lower() for k in CAMERA_SKIP):
+            print(f"Using camera [{i}] {n}")
+            return i
+    print("No USB webcam found by name, using camera 0. Set CAMERA_SOURCE to the right number.")
+    return 0
+
+
 class Camera:
     """Reads the stream in a background thread so we always process the newest frame."""
 
-    def __init__(self, url):
-        self.cap = cv2.VideoCapture(url)
+    def __init__(self, source):
+        if isinstance(source, str):                          # URL (DroidCam etc.)
+            self.cap = cv2.VideoCapture(source)
+        else:                                                # USB camera index
+            self.cap = cv2.VideoCapture(source, cv2.CAP_AVFOUNDATION)
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_RES[0])
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_RES[1])
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.frame, self.count, self.alive = None, 0, True
         self.lock = threading.Lock()
@@ -117,7 +151,7 @@ class Camera:
 
 # ------------------------------------------------------------------ link
 class Link:
-    """Text lines to/from the Arduino over UDP or USB serial, with a live log."""
+    """Text lines to/from the ESP32 over USB serial or UDP, with a live log."""
 
     def __init__(self):
         self.log = deque(maxlen=12)
@@ -129,30 +163,38 @@ class Link:
             if LINK == "wifi":
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self.sock.setblocking(False)
-                self.desc = f"Wi-Fi UDP {ARDUINO_IP}:{ARDUINO_PORT}"
+                self.desc = f"Wi-Fi UDP {ESP_IP}:{ESP_PORT}"
             else:
                 import serial
                 from serial.tools import list_ports
+                # ESP32-S3 boards show up as usbserial / wchusbserial (UART port) or usbmodem (USB port)
                 port = SERIAL_PORT or next((p.device for p in list_ports.comports()
-                                            if "usbmodem" in p.device), None)
+                                            if any(k in p.device for k in
+                                                   ("usbserial", "wchusbserial", "SLAB", "usbmodem"))), None)
                 if port is None:
-                    raise RuntimeError("no /dev/cu.usbmodem* found")
-                self.ser = serial.Serial(port, SERIAL_BAUD, timeout=0)
+                    raise RuntimeError("no ESP32 USB port found - plugged in? data cable?")
+                self.ser = serial.Serial()
+                self.ser.port, self.ser.baudrate, self.ser.timeout = port, SERIAL_BAUD, 0
+                self.ser.dtr = False          # don't hold the ESP32 in reset / boot mode
+                self.ser.rts = False
+                self.ser.open()
+                time.sleep(1.5)               # ESP32 may restart when the port opens
+                self.ser.reset_input_buffer()
                 self.desc = f"USB serial {port}"
         except Exception as e:
             self.desc = f"NOT CONNECTED ({e})"
-        print("Arduino link:", self.desc)
+        print("ESP32 link:", self.desc)
 
     def _note(self, direction, line):
         stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
         self.log.append((direction, f"{stamp} {direction} {line}"))
         if PRINT_TRAFFIC:
-            print(f"{stamp}  {'PC -> Arduino' if direction == 'TX' else 'Arduino -> PC'}  {line}")
+            print(f"{stamp}  {'PC -> ESP32' if direction == 'TX' else 'ESP32 -> PC'}  {line}")
 
     def send(self, line):
         try:
             if self.sock:
-                self.sock.sendto((line + "\n").encode(), (ARDUINO_IP, ARDUINO_PORT))
+                self.sock.sendto((line + "\n").encode(), (ESP_IP, ESP_PORT))
             elif self.ser:
                 self.ser.write((line + "\n").encode())
             else:
@@ -404,7 +446,7 @@ def link_tile(link, mode):
     online = age is not None and age < 2
     cv2.putText(img, "4. IoT link  (" + mode + ")", (8, 22), FONT, 0.6, (0, 255, 255), 2)
     cv2.putText(img, link.desc[:48], (8, 44), FONT, 0.4, (200, 200, 200), 1)
-    cv2.putText(img, "Arduino: " + ("ONLINE" if online else "NO REPLY"), (8, 66), FONT, 0.55,
+    cv2.putText(img, "ESP32: " + ("ONLINE" if online else "NO REPLY"), (8, 66), FONT, 0.55,
                 (0, 255, 0) if online else (0, 0, 255), 2)
     cv2.putText(img, "status: " + link.last_status, (8, 88), FONT, 0.45, (255, 255, 255), 1)
     y = 112
@@ -418,9 +460,10 @@ def link_tile(link, mode):
 
 # ------------------------------------------------------------------ main
 def main():
-    cam = Camera(CAMERA_URL)
+    source = pick_camera()
+    cam = Camera(source)
     if not cam.is_open():
-        print(f"Could not open {CAMERA_URL} (DroidCam open on the phone? same network? IP right?)")
+        print(f"Could not open camera {source}. Plugged in? Try CAMERA_SOURCE = 0, 1, 2 ...")
         return
     link = Link()
 

@@ -1,48 +1,64 @@
-// Smart Desk - CoreXY gantry controller (Arduino Uno R4 WiFi + 2x A4988 / HW-134A)
+// Smart Desk - CoreXY gantry controller
+// Board: ESP32-S3-N16R8 (Arduino IDE: "ESP32S3 Dev Module") + 2x A4988 (HW-134A)
 //
-// Receives text commands over Wi-Fi (UDP port 4210) AND over USB serial (115200 baud):
-//   T,x,y,s   target in gantry mm, s = 1 if the object is stable (move) / 0 (wait)
-//   N         no object (heartbeat, do nothing)
+// Commands come in over USB serial (115200) AND Wi-Fi UDP (port 4210):
+//   T,x,y,s   target in gantry mm, s = 1 if the object is still (move) / 0 (wait)
+//   N         no object (heartbeat)
 //   H         "carriage is at home now" -> position = (0,0)
 //   S         stop where you are
 // Sends back 5x per second:   P,x,y,STATE,LINK     (STATE = IDLE / MOVING / ARRIVED)
 //
-// You can also type the same commands in the Serial Monitor (115200, Newline) to test.
+// LEDs + buzzer:
+//   yellow ON = charger is moving
+//   green  ON = charger has arrived under the device (goes off when it moves again
+//               or when the device is taken off the desk)
+//   buzzer: one beep when the charger arrives
 //
 // BEFORE POWER-ON: push the carriage by hand into the home corner (gantry 0,0).
 
-#include <WiFiS3.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
 
-// ===================== SETTINGS =====================
-#define USE_WIFI 0                       // 0 = USB cable only, 1 = also Wi-Fi
-const char WIFI_SSID[] = "YOUR_HOTSPOT"; // 2.4 GHz WPA2 network (phone hotspot works)
-const char WIFI_PASS[] = "YOUR_PASSWORD";
+// ===================== WI-FI =====================
+// 0 = off (USB cable only)
+// 1 = ESP32 makes its OWN Wi-Fi network (no router/hotspot needed). Connect the Mac to it,
+//     then in smart_desk.py: LINK = "wifi", ESP_IP = "192.168.4.1"
+// 2 = ESP32 joins an existing 2.4 GHz Wi-Fi (WPA2 password network, not eduroam)
+#define WIFI_MODE 1
+const char AP_SSID[] = "SmartDesk";          // mode 1: network the ESP32 creates
+const char AP_PASS[] = "smartdesk123";       // mode 1: at least 8 characters
+const char STA_SSID[] = "YOUR_WIFI";         // mode 2
+const char STA_PASS[] = "YOUR_PASSWORD";     // mode 2
 const unsigned int UDP_PORT = 4210;
 
-// Motor A (left)  - tested by Chan
-const int A_STEP = 2;
-const int A_DIR  = 5;
-// Motor B (right) - CHECK THESE against the real wiring
-const int B_STEP = 3;
-const int B_DIR  = 4;
+// ===================== PINS (ESP32-S3) =====================
+// Safe GPIOs only: not 0/3/45/46 (boot pins), 19/20 (USB), 35-37 (PSRAM on N16R8), 43/44 (UART)
+const int A_STEP = 4;      // Driver 1 STEP
+const int A_DIR  = 5;      // Driver 1 DIR
+const int B_STEP = 6;      // Driver 2 STEP
+const int B_DIR  = 7;      // Driver 2 DIR
+const int LED_YELLOW = 15; // ON = charger moving                    (via 220-330 ohm)
+const int LED_GREEN  = 16; // ON = charger arrived under the device (via 220-330 ohm)
+const int BUZZER_PIN = 17; // buzzer + (2-pin) or S / I/O (3-pin module)
+const bool BUZZER_ACTIVE = true;       // true = beeps on plain DC. If it only clicks, set false
+const bool BUZZER_LOW_TRIGGER = false; // 3-pin module that beeps when S is LOW (beeps at startup
+                                       // and goes quiet on arrival) -> set true
 
-const int LED_PIN    = LED_BUILTIN;     // on while moving
-const int BUZZER_PIN = -1;              // set to the buzzer pin to beep on arrival, -1 = off
-
-float STEPS_PER_MM = 5.0;               // CALIBRATE (see bottom of file)
-const float TRAVEL_X_MM = 142.0;
+// ===================== MOTION =====================
+float STEPS_PER_MM = 5.0;                 // CALIBRATE (see bottom of file)
+const float TRAVEL_X_MM = 142.0;          // must match WORKSPACE_MM in smart_desk.py
 const float TRAVEL_Y_MM = 142.0;
-// Speed (bigger number = slower). Stepper motors are STRONGER at low speed.
-const unsigned long CRUISE_INTERVAL_US = 10000;  // VERY SLOW: 25 steps per second (Chan's test was 333)
-const unsigned long START_INTERVAL_US  = 10000;  // even slower when starting / stopping
-const long RAMP_STEPS = 20;                      // steps used to speed up and slow down
-const float DEADBAND_MM = 3.0;          // ignore target changes smaller than this
+// Speed (bigger number = slower). Steppers are stronger at low speed.
+const unsigned long CRUISE_INTERVAL_US = 40000;  // time between steps at full speed (25 steps/s)
+const unsigned long START_INTERVAL_US  = 60000;  // slower when starting / stopping
+const long RAMP_STEPS = 20;                      // steps used to speed up / slow down
+const float DEADBAND_MM = 3.0;            // ignore target changes smaller than this
 
 // Direction fixes (see calibration at the bottom of the file)
 bool INVERT_A = false;
 bool INVERT_B = false;
 bool SWAP_AB  = false;
-// ====================================================
+// ==================================================
 
 WiFiUDP Udp;
 bool wifiOk = false;
@@ -50,13 +66,14 @@ IPAddress peerIp;
 uint16_t peerPort = 0;
 
 long posA = 0, posB = 0, tgtA = 0, tgtB = 0;
-long startA = 0, startB = 0;           // where the current move started (for the ramp)
+long startA = 0, startB = 0;
 int lastDirA = -1, lastDirB = -1;
 unsigned long lastStepA = 0, lastStepB = 0;
 float targetX = 0, targetY = 0;
 bool wasMoving = false;
+bool arrived = false;                  // charger is sitting under the device
 const char *state = "IDLE";
-unsigned long lastMsgMs = 0, lastStatusMs = 0, lastUdpPollMs = 0;
+unsigned long lastMsgMs = 0, lastStatusMs = 0;
 
 char serialBuf[64];
 int serialLen = 0;
@@ -82,18 +99,17 @@ void stepsToMm(long a, long b, float &x, float &y) {
 }
 
 void setTarget(float x, float y) {
-  x = constrain(x, 0, TRAVEL_X_MM);
-  y = constrain(y, 0, TRAVEL_Y_MM);
+  x = constrain(x, 0.0f, TRAVEL_X_MM);
+  y = constrain(y, 0.0f, TRAVEL_Y_MM);
   targetX = x; targetY = y;
   mmToSteps(x, y, tgtA, tgtB);
   startA = posA; startB = posB;
 }
 
-// one non-blocking step for one motor if it's time
+// one non-blocking step for one motor if it's time (with start/stop ramp)
 void serviceMotor(int stepPin, int dirPin, long &pos, long tgt, long start,
                   unsigned long &last, int &lastDir) {
   if (pos == tgt) return;
-  // trapezoid ramp: slow near the start and the end of every move, fast in the middle
   long done = labs(pos - start), left = labs(tgt - pos);
   long r = (done < left) ? done : left;
   unsigned long interval = (r >= RAMP_STEPS) ? CRUISE_INTERVAL_US
@@ -113,13 +129,42 @@ void serviceMotor(int stepPin, int dirPin, long &pos, long tgt, long start,
   last = now;
 }
 
+// ---------- buzzer (non-blocking) ----------
+int beepsLeft = 0;
+unsigned long beepNextMs = 0;
+bool beepOn = false;
+
+void beep(int times) { beepsLeft = times; beepNextMs = 0; }
+
+void buzzerWrite(bool on) {
+  if (!BUZZER_ACTIVE) {                  // passive buzzer needs a tone
+    if (on) tone(BUZZER_PIN, 2500); else noTone(BUZZER_PIN);
+  } else {
+    digitalWrite(BUZZER_PIN, (on != BUZZER_LOW_TRIGGER) ? HIGH : LOW);
+  }
+}
+
+void serviceBuzzer(unsigned long ms) {
+  if (beepsLeft == 0 && !beepOn) return;
+  if (ms < beepNextMs) return;
+  if (beepOn) {                          // end of a beep -> short pause
+    buzzerWrite(false);
+    beepOn = false;
+    beepNextMs = ms + 100;
+  } else if (beepsLeft > 0) {            // start next beep
+    buzzerWrite(true);
+    beepOn = true;
+    beepsLeft--;
+    beepNextMs = ms + 120;
+  }
+}
+
 // ---------- messages ----------
-// float -> "12.3" without relying on printf float support
-void fmt1(float v, char *out) {
+void fmt1(float v, char *out) {          // float -> "12.3"
   long t = lround(v * 10);
   const char *sign = (t < 0) ? "-" : "";
   if (t < 0) t = -t;
-  snprintf(out, 12, "%s%ld.%ld", sign, t / 10, t % 10);
+  snprintf(out, 16, "%s%ld.%ld", sign, t / 10, t % 10);
 }
 
 void sendLine(const char *line) {
@@ -132,13 +177,11 @@ void sendLine(const char *line) {
   }
 }
 
-void handleLine(char *line, const char *src) {
+void handleLine(char *line, bool fromWifi) {
   while (*line == ' ') line++;
   if (*line == 0) return;
   lastMsgMs = millis();
-
-  // echo everything that came over Wi-Fi so the Serial Monitor shows live traffic too
-  if (src[0] == 'W') { Serial.print("RX wifi: "); Serial.println(line); }
+  if (fromWifi) { Serial.print("RX wifi: "); Serial.println(line); }
 
   char cmd = toupper(line[0]);
   if (cmd == 'T') {
@@ -153,6 +196,9 @@ void handleLine(char *line, const char *src) {
     if (stable && (fabs(x - targetX) > DEADBAND_MM || fabs(y - targetY) > DEADBAND_MM)) {
       setTarget(x, y);
     }
+  } else if (cmd == 'N') {              // device taken away -> green off
+    arrived = false;
+    if (state[0] == 'A') state = "IDLE";
   } else if (cmd == 'H') {
     posA = posB = tgtA = tgtB = startA = startB = 0;
     targetX = targetY = 0;
@@ -162,7 +208,6 @@ void handleLine(char *line, const char *src) {
     stepsToMm(posA, posB, targetX, targetY);
     sendLine("OK,STOP");
   }
-  // 'N' = heartbeat, nothing to do
 }
 
 void pollSerial() {
@@ -171,7 +216,7 @@ void pollSerial() {
     if (c == '\n' || c == '\r') {
       if (serialLen > 0) {
         serialBuf[serialLen] = 0;
-        handleLine(serialBuf, "S");
+        handleLine(serialBuf, false);
         serialLen = 0;
       }
     } else if (serialLen < (int)sizeof(serialBuf) - 1) {
@@ -191,52 +236,51 @@ void pollUdp() {
   peerPort = Udp.remotePort();
   char *nl = strpbrk(buf, "\r\n");
   if (nl) *nl = 0;
-  handleLine(buf, "W");
+  handleLine(buf, true);
 }
 
-void beep() {
-  if (BUZZER_PIN < 0) return;
-  tone(BUZZER_PIN, 2000, 150);
-}
-
-void connectWifi() {
-  if (WiFi.status() == WL_NO_MODULE) {
-    Serial.println("WiFi module not found -> USB only");
-    return;
-  }
-  Serial.print("Connecting to ");
-  Serial.println(WIFI_SSID);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    delay(3000);
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi FAILED -> USB only (check SSID/password, must be 2.4 GHz)");
-    return;
-  }
-  t0 = millis();
-  while (WiFi.localIP() == IPAddress(0, 0, 0, 0) && millis() - t0 < 10000) delay(200);
+void startWifi() {
+#if WIFI_MODE == 1
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  delay(200);
   Udp.begin(UDP_PORT);
   wifiOk = true;
-  Serial.print("WiFi OK. Put this in smart_desk.py -> ARDUINO_IP = \"");
+  Serial.print("Wi-Fi network \"");
+  Serial.print(AP_SSID);
+  Serial.print("\" is up. Connect the Mac to it, then ESP_IP = \"");
+  Serial.print(WiFi.softAPIP());
+  Serial.println("\"");
+#elif WIFI_MODE == 2
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(STA_SSID, STA_PASS);
+  Serial.print("Joining ");
+  Serial.println(STA_SSID);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(250);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi FAILED -> USB only (check name/password, must be 2.4 GHz)");
+    return;
+  }
+  Udp.begin(UDP_PORT);
+  wifiOk = true;
+  Serial.print("Wi-Fi OK. In smart_desk.py set ESP_IP = \"");
   Serial.print(WiFi.localIP());
   Serial.println("\"");
+#endif
 }
 
 void setup() {
   pinMode(A_STEP, OUTPUT); pinMode(A_DIR, OUTPUT);
   pinMode(B_STEP, OUTPUT); pinMode(B_DIR, OUTPUT);
-  pinMode(LED_PIN, OUTPUT);
-  if (BUZZER_PIN >= 0) pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT); pinMode(LED_YELLOW, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  buzzerWrite(false);
 
   Serial.begin(115200);
-  unsigned long t0 = millis();
-  while (!Serial && millis() - t0 < 2000) {}
-  Serial.println("Smart Desk gantry. Carriage must be at home (0,0) now.");
-#if USE_WIFI
-  connectWifi();
-#endif
+  delay(300);
+  Serial.println("Smart Desk gantry (ESP32-S3). Carriage must be at home (0,0) now.");
+  startWifi();
   Serial.println("Ready. Commands: T,x,y  H  S");
 }
 
@@ -244,29 +288,31 @@ void loop() {
   serviceMotor(A_STEP, A_DIR, posA, tgtA, startA, lastStepA, lastDirA);
   serviceMotor(B_STEP, B_DIR, posB, tgtB, startB, lastStepB, lastDirB);
 
+  unsigned long ms = millis();
   bool moving = (posA != tgtA) || (posB != tgtB);
   if (moving) {
     state = "MOVING";
+    arrived = false;
   } else if (wasMoving) {
     state = "ARRIVED";
-    beep();
+    arrived = true;
+    beep(1);
   }
   wasMoving = moving;
-  digitalWrite(LED_PIN, moving ? HIGH : LOW);
+
+  bool link = lastMsgMs != 0 && ms - lastMsgMs < 2000;
+  digitalWrite(LED_YELLOW, moving ? HIGH : LOW);
+  digitalWrite(LED_GREEN, arrived ? HIGH : LOW);
+  serviceBuzzer(ms);
 
   pollSerial();
-  unsigned long ms = millis();
-  if (wifiOk && ms - lastUdpPollMs >= 20) {   // Wi-Fi calls are slow, don't do them every loop
-    lastUdpPollMs = ms;
-    pollUdp();
-  }
+  if (wifiOk) pollUdp();
 
   if (ms - lastStatusMs >= 200) {
     lastStatusMs = ms;
     float x, y;
     stepsToMm(posA, posB, x, y);
-    bool link = lastMsgMs != 0 && ms - lastMsgMs < 2000;
-    char xs[12], ys[12], out[64];
+    char xs[16], ys[16], out[64];
     fmt1(x, xs); fmt1(y, ys);
     snprintf(out, sizeof(out), "P,%s,%s,%s,%s", xs, ys, state, link ? "LINK" : "NOLINK");
     sendLine(out);
@@ -277,8 +323,7 @@ void loop() {
  Use the Python window keys (or type in the Serial Monitor), watching the carriage
  FROM ABOVE, like the camera sees it:
 
- 1) Push the carriage to the corner that is TOP-LEFT of the purple box in tile 6,
-    power on (or press h).
+ 1) Push the carriage to the corner that is TOP-LEFT in tile 6 (marker corner), press h.
  2) Press 2  (target 100,0)  -> carriage should move RIGHT only.
       moves up/down instead     -> set INVERT_B = true, re-upload, retry
       moves LEFT                -> flip both INVERT_A and INVERT_B
