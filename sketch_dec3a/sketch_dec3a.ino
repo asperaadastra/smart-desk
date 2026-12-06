@@ -1,87 +1,61 @@
-// Smart Desk - CoreXY gantry controller
-// Board: ESP32-S3-N16R8 (Arduino IDE: "ESP32S3 Dev Module") + 2x A4988 (HW-134A)
+
+// Smart Desk - LIMITS TEST (ESP32-S3 + 2x A4988, CoreXY)
+// Find the real travel of the gantry and test a square at the limits, safely.
 //
-// Commands come in over USB serial (115200) AND Wi-Fi UDP (port 4210):
-//   T,x,y,s   target in gantry mm, s = 1 if the object is still (move) / 0 (wait)
-//   N         no object (heartbeat)
-//   H         "carriage is at home now" -> position = (0,0)
-//   S         stop where you are
-// Sends back 5x per second:   P,x,y,STATE,LINK     (STATE = IDLE / MOVING / ARRIVED)
+// Serial Monitor: 115200 baud, line ending "Newline". Commands:
+//   h            carriage is at home now (top-left corner) -> position = (0,0)
+//   x 10         move 10 mm right   (x -10 = left)
+//   y 10         move 10 mm down    (y -10 = up)
+//   go 80 80     move to an exact position (mm)
+//   pos          print where the carriage is
+//   maxx         save the current X as the right limit
+//   maxy         save the current Y as the bottom limit
+//   max          drive ONE square at the limits (minus the safety margin)
+//   square 50    drive one 50 mm square from the current position
+//   margin 0     extra gap inside the limits (mm), default 0
+//   speed 20000  time between steps in us (bigger = slower)
+//   spm 2.75     steps per mm
+//   s            STOP immediately (works during a move)
+//   help         show this list
 //
-// LEDs + buzzer:
-//   yellow ON = charger is moving
-//   green  ON = charger has arrived under the device (goes off when it moves again
-//               or when the device is taken off the desk)
-//   buzzer: one beep when the charger arrives
-//
-// BEFORE POWER-ON: push the carriage by hand into the home corner (gantry 0,0).
+// HOW TO FIND THE LIMITS
+//  1) Push the carriage into the top-left corner by hand, type h.
+//  2) Type x 10 again and again (x 2 when close). Stop ~3 mm before the right end, type maxx.
+//  3) Type go 0 0. Then y 10 again and again, stop ~3 mm before the bottom end, type maxy.
+//  4) Type go 0 0, then max. Watch it drive the full square. Type s if anything looks wrong.
+//  5) Copy the printed lines into smart_desk_esp32.ino and smart_desk.py.
 
-#include <WiFi.h>
-#include <WiFiUdp.h>
+// ---------- same settings as smart_desk_esp32.ino ----------
+const int A_STEP = 4;
+const int A_DIR  = 5;
+const int B_STEP = 6;
+const int B_DIR  = 7;
+const int LED_YELLOW = 15;
+const int LED_GREEN  = 16;
+const int BUZZER_PIN = 17;
 
-// ===================== WI-FI =====================
-// 0 = off (USB cable only)
-// 1 = ESP32 makes its OWN Wi-Fi network (no router/hotspot needed). Connect the Mac to it,
-//     then in smart_desk.py: LINK = "wifi", ESP_IP = "192.168.4.1"
-// 2 = ESP32 joins an existing 2.4 GHz Wi-Fi (WPA2 password network, not eduroam)
-#define WIFI_MODE 1
-const char AP_SSID[] = "SmartDesk";          // mode 1: network the ESP32 creates
-const char AP_PASS[] = "smartdesk123";       // mode 1: at least 8 characters
-const char STA_SSID[] = "YOUR_WIFI";         // mode 2
-const char STA_PASS[] = "YOUR_PASSWORD";     // mode 2
-const unsigned int UDP_PORT = 4210;
-
-// ===================== PINS (ESP32-S3) =====================
-// Safe GPIOs only: not 0/3/45/46 (boot pins), 19/20 (USB), 35-37 (PSRAM on N16R8), 43/44 (UART)
-const int A_STEP = 4;      // Driver 1 STEP
-const int A_DIR  = 5;      // Driver 1 DIR
-const int B_STEP = 6;      // Driver 2 STEP
-const int B_DIR  = 7;      // Driver 2 DIR
-const int LED_YELLOW = 15; // ON = charger moving                    (via 220-330 ohm)
-const int LED_GREEN  = 16; // ON = charger arrived under the device (via 220-330 ohm)
-const int BUZZER_PIN = 17; // buzzer + (2-pin) or S / I/O (3-pin module)
-const bool BUZZER_ACTIVE = true;       // true = beeps on plain DC. If it only clicks, set false
-const bool BUZZER_LOW_TRIGGER = false; // 3-pin module that beeps when S is LOW (beeps at startup
-                                       // and goes quiet on arrival) -> set true
-
-// ===================== MOTION =====================
-float STEPS_PER_MM = 2.75;                // calibrated with the 5 cm square test
-const float TRAVEL_X_MM = 160.0;          // must match GANTRY_TRAVEL_MM in smart_desk.py
-const float TRAVEL_Y_MM = 160.0;
-// Speed (bigger number = slower). Steppers are stronger at low speed.
-const unsigned long CRUISE_INTERVAL_US = 40000;  // time between steps at full speed (25 steps/s)
-const unsigned long START_INTERVAL_US  = 60000;  // slower when starting / stopping
-const long RAMP_STEPS = 20;                      // steps used to speed up / slow down
-const float DEADBAND_MM = 3.0;            // ignore target changes smaller than this
-
-// Direction fixes (see calibration at the bottom of the file)
+float STEPS_PER_MM = 2.75;
+unsigned long CRUISE_INTERVAL_US = 40000;
+const unsigned long START_INTERVAL_US = 60000;
+const long RAMP_STEPS = 20;
 bool INVERT_A = false;
 bool INVERT_B = false;
 bool SWAP_AB  = false;
-// ==================================================
+// ------------------------------------------------------------
 
-WiFiUDP Udp;
-bool wifiOk = false;
-IPAddress peerIp;
-uint16_t peerPort = 0;
+float maxX = 160.0, maxY = 160.0;   // limits (update with maxx / maxy)
+float MARGIN = 0.0;     // no extra gap: the measured limits are already safe
+bool stopRequested = false;
 
-long posA = 0, posB = 0, tgtA = 0, tgtB = 0;
-long startA = 0, startB = 0;
+long posA = 0, posB = 0;
 int lastDirA = -1, lastDirB = -1;
 unsigned long lastStepA = 0, lastStepB = 0;
-float targetX = 0, targetY = 0;
-bool wasMoving = false;
-bool arrived = false;                  // charger is sitting under the device
-const char *state = "IDLE";
-unsigned long lastMsgMs = 0, lastStatusMs = 0;
-
-char serialBuf[64];
-int serialLen = 0;
+char buf[40];
+int len = 0;
 
 // ---------- CoreXY math ----------
 void mmToSteps(float x, float y, long &a, long &b) {
-  float am = x + y;          // CoreXY: A = X + Y
-  float bm = x - y;          //         B = X - Y
+  float am = x + y, bm = x - y;
   if (SWAP_AB) { float t = am; am = bm; bm = t; }
   if (INVERT_A) am = -am;
   if (INVERT_B) bm = -bm;
@@ -98,238 +72,176 @@ void stepsToMm(long a, long b, float &x, float &y) {
   y = (am - bm) / 2.0;
 }
 
-void setTarget(float x, float y) {
-  x = constrain(x, 0.0f, TRAVEL_X_MM);
-  y = constrain(y, 0.0f, TRAVEL_Y_MM);
-  targetX = x; targetY = y;
-  mmToSteps(x, y, tgtA, tgtB);
-  startA = posA; startB = posB;
+float curX() { float x, y; stepsToMm(posA, posB, x, y); return x; }
+float curY() { float x, y; stepsToMm(posA, posB, x, y); return y; }
+
+void printPos() {
+  Serial.print("   position: (");
+  Serial.print(curX(), 1); Serial.print(", "); Serial.print(curY(), 1);
+  Serial.println(") mm");
 }
 
-// one non-blocking step for one motor if it's time (with start/stop ramp)
-void serviceMotor(int stepPin, int dirPin, long &pos, long tgt, long start,
-                  unsigned long &last, int &lastDir) {
-  if (pos == tgt) return;
+bool stepOne(int stepPin, int dirPin, long &pos, long tgt, long start, unsigned long &last, int &lastDir) {
+  if (pos == tgt) return false;
   long done = labs(pos - start), left = labs(tgt - pos);
   long r = (done < left) ? done : left;
-  unsigned long interval = (r >= RAMP_STEPS) ? CRUISE_INTERVAL_US
-      : START_INTERVAL_US - (START_INTERVAL_US - CRUISE_INTERVAL_US) * r / RAMP_STEPS;
+  unsigned long cruise = CRUISE_INTERVAL_US;
+  unsigned long startI = (START_INTERVAL_US > cruise) ? START_INTERVAL_US : cruise;
+  unsigned long interval = (r >= RAMP_STEPS) ? cruise : startI - (startI - cruise) * r / RAMP_STEPS;
   unsigned long now = micros();
-  if (now - last < interval) return;
+  if (now - last < interval) return true;
   int dir = (tgt > pos) ? 1 : 0;
-  if (dir != lastDir) {
-    digitalWrite(dirPin, dir ? HIGH : LOW);
-    delayMicroseconds(5);                  // A4988 needs DIR set before STEP
-    lastDir = dir;
-  }
-  digitalWrite(stepPin, HIGH);
-  delayMicroseconds(3);
-  digitalWrite(stepPin, LOW);
+  if (dir != lastDir) { digitalWrite(dirPin, dir ? HIGH : LOW); delayMicroseconds(5); lastDir = dir; }
+  digitalWrite(stepPin, HIGH); delayMicroseconds(3); digitalWrite(stepPin, LOW);
   pos += dir ? 1 : -1;
   last = now;
+  return true;
 }
 
-// ---------- buzzer (non-blocking) ----------
-int beepsLeft = 0;
-unsigned long beepNextMs = 0;
-bool beepOn = false;
+void beep() { digitalWrite(BUZZER_PIN, HIGH); delay(100); digitalWrite(BUZZER_PIN, LOW); }
 
-void beep(int times) { beepsLeft = times; beepNextMs = 0; }
+void checkStop();   // reads only the stop command while moving
 
-void buzzerWrite(bool on) {
-  if (!BUZZER_ACTIVE) {                  // passive buzzer needs a tone
-    if (on) tone(BUZZER_PIN, 2500); else noTone(BUZZER_PIN);
-  } else {
-    digitalWrite(BUZZER_PIN, (on != BUZZER_LOW_TRIGGER) ? HIGH : LOW);
-  }
-}
-
-void serviceBuzzer(unsigned long ms) {
-  if (beepsLeft == 0 && !beepOn) return;
-  if (ms < beepNextMs) return;
-  if (beepOn) {                          // end of a beep -> short pause
-    buzzerWrite(false);
-    beepOn = false;
-    beepNextMs = ms + 100;
-  } else if (beepsLeft > 0) {            // start next beep
-    buzzerWrite(true);
-    beepOn = true;
-    beepsLeft--;
-    beepNextMs = ms + 120;
-  }
-}
-
-// ---------- messages ----------
-void fmt1(float v, char *out) {          // float -> "12.3"
-  long t = lround(v * 10);
-  const char *sign = (t < 0) ? "-" : "";
-  if (t < 0) t = -t;
-  snprintf(out, 16, "%s%ld.%ld", sign, t / 10, t % 10);
-}
-
-void sendLine(const char *line) {
-  Serial.println(line);
-  if (wifiOk && peerPort != 0) {
-    Udp.beginPacket(peerIp, peerPort);
-    Udp.print(line);
-    Udp.print("\n");
-    Udp.endPacket();
-  }
-}
-
-void handleLine(char *line, bool fromWifi) {
-  while (*line == ' ') line++;
-  if (*line == 0) return;
-  lastMsgMs = millis();
-  if (fromWifi) { Serial.print("RX wifi: "); Serial.println(line); }
-
-  char cmd = toupper(line[0]);
-  if (cmd == 'T') {
-    char *p = strchr(line, ',');
-    if (!p) return;
-    float x = atof(p + 1);
-    p = strchr(p + 1, ',');
-    if (!p) return;
-    float y = atof(p + 1);
-    p = strchr(p + 1, ',');
-    int stable = p ? atoi(p + 1) : 1;      // typed by hand without s -> move
-    if (stable && (fabs(x - targetX) > DEADBAND_MM || fabs(y - targetY) > DEADBAND_MM)) {
-      setTarget(x, y);
+// absolute move; returns false if stopped
+bool moveTo(float x, float y) {
+  long tA, tB;
+  mmToSteps(x, y, tA, tB);
+  long sA = posA, sB = posB;
+  stopRequested = false;
+  digitalWrite(LED_YELLOW, HIGH);
+  digitalWrite(LED_GREEN, LOW);
+  while (true) {
+    bool ma = stepOne(A_STEP, A_DIR, posA, tA, sA, lastStepA, lastDirA);
+    bool mb = stepOne(B_STEP, B_DIR, posB, tB, sB, lastStepB, lastDirB);
+    if (!ma && !mb) break;
+    checkStop();
+    if (stopRequested) {
+      digitalWrite(LED_YELLOW, LOW);
+      Serial.println(">> STOPPED");
+      printPos();
+      return false;
     }
-  } else if (cmd == 'N') {              // device taken away -> green off
-    arrived = false;
-    if (state[0] == 'A') state = "IDLE";
-  } else if (cmd == 'H') {
-    posA = posB = tgtA = tgtB = startA = startB = 0;
-    targetX = targetY = 0;
-    sendLine("OK,HOME");
-  } else if (cmd == 'S') {
-    tgtA = startA = posA; tgtB = startB = posB;
-    stepsToMm(posA, posB, targetX, targetY);
-    sendLine("OK,STOP");
   }
+  digitalWrite(LED_YELLOW, LOW);
+  digitalWrite(LED_GREEN, HIGH);
+  beep();
+  return true;
 }
 
-void pollSerial() {
+bool moveBy(float dx, float dy) { return moveTo(curX() + dx, curY() + dy); }
+
+// while moving: only a full line "s" stops; anything else is ignored until the move ends
+void checkStop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (serialLen > 0) {
-        serialBuf[serialLen] = 0;
-        handleLine(serialBuf, false);
-        serialLen = 0;
+      if (len > 0) {
+        buf[len] = 0; len = 0;
+        if ((buf[0] == 's' || buf[0] == 'S') && buf[1] == 0) stopRequested = true;
+        else { Serial.print(">> busy moving, ignored: "); Serial.println(buf); }
       }
-    } else if (serialLen < (int)sizeof(serialBuf) - 1) {
-      serialBuf[serialLen++] = c;
+    } else if (len < (int)sizeof(buf) - 1) {
+      buf[len++] = c;
     }
   }
 }
 
-void pollUdp() {
-  int n = Udp.parsePacket();
-  if (n <= 0) return;
-  char buf[64];
-  int len = Udp.read(buf, sizeof(buf) - 1);
-  if (len <= 0) return;
-  buf[len] = 0;
-  peerIp = Udp.remoteIP();
-  peerPort = Udp.remotePort();
-  char *nl = strpbrk(buf, "\r\n");
-  if (nl) *nl = 0;
-  handleLine(buf, true);
+void printResult() {
+  Serial.println();
+  Serial.println("---- copy into smart_desk_esp32.ino ----");
+  Serial.print("const float TRAVEL_X_MM = "); Serial.print(maxX - MARGIN, 1); Serial.println(";");
+  Serial.print("const float TRAVEL_Y_MM = "); Serial.print(maxY - MARGIN, 1); Serial.println(";");
+  Serial.print("float STEPS_PER_MM = "); Serial.print(STEPS_PER_MM, 3); Serial.println(";");
+  Serial.println("---- copy into smart_desk.py ----");
+  Serial.print("GANTRY_TRAVEL_MM = ("); Serial.print(maxX - MARGIN, 1);
+  Serial.print(", "); Serial.print(maxY - MARGIN, 1); Serial.println(")");
+  Serial.println("----------------------------------------");
 }
 
-void startWifi() {
-#if WIFI_MODE == 1
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  delay(200);
-  Udp.begin(UDP_PORT);
-  wifiOk = true;
-  Serial.print("Wi-Fi network \"");
-  Serial.print(AP_SSID);
-  Serial.print("\" is up. Connect the Mac to it, then ESP_IP = \"");
-  Serial.print(WiFi.softAPIP());
-  Serial.println("\"");
-#elif WIFI_MODE == 2
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(STA_SSID, STA_PASS);
-  Serial.print("Joining ");
-  Serial.println(STA_SSID);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(250);
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi FAILED -> USB only (check name/password, must be 2.4 GHz)");
-    return;
+void help() {
+  Serial.println("Commands: h | x <mm> | y <mm> | go <x> <y> | pos | maxx | maxy | max |");
+  Serial.println("          square <mm> | margin <mm> | speed <us> | spm <val> | s (stop) | help");
+}
+
+void runMaxSquare() {
+  float x0 = MARGIN, y0 = MARGIN, x1 = maxX - MARGIN, y1 = maxY - MARGIN;
+  if (x1 <= x0 || y1 <= y0) { Serial.println(">> Limits too small, set maxx / maxy first"); return; }
+  Serial.print(">> MAX SQUARE from ("); Serial.print(x0, 0); Serial.print(", "); Serial.print(y0, 0);
+  Serial.print(") to ("); Serial.print(x1, 0); Serial.print(", "); Serial.print(y1, 0);
+  Serial.println(")  - type s to stop");
+  const char *names[5] = {"start corner", "RIGHT edge", "BOTTOM-RIGHT", "BOTTOM-LEFT", "back to start"};
+  float xs[5] = {x0, x1, x1, x0, x0};
+  float ys[5] = {y0, y0, y1, y1, y0};
+  for (int i = 0; i < 5; i++) {
+    Serial.print("   -> "); Serial.println(names[i]);
+    if (!moveTo(xs[i], ys[i])) return;
+    delay(500);
   }
-  Udp.begin(UDP_PORT);
-  wifiOk = true;
-  Serial.print("Wi-Fi OK. In smart_desk.py set ESP_IP = \"");
-  Serial.print(WiFi.localIP());
-  Serial.println("\"");
-#endif
+  Serial.println(">> Max square done, no problems?");
+  printResult();
+}
+
+void handle(char *cmd) {
+  char *arg = strchr(cmd, ' ');
+  if (arg) { *arg = 0; arg++; }
+  if (!strcmp(cmd, "h")) {
+    posA = posB = 0;
+    Serial.println(">> HOME set: (0, 0)");
+  } else if (!strcmp(cmd, "x") && arg) {
+    moveBy(atof(arg), 0); printPos();
+  } else if (!strcmp(cmd, "y") && arg) {
+    moveBy(0, atof(arg)); printPos();
+  } else if (!strcmp(cmd, "go") && arg) {
+    char *a2 = strchr(arg, ' ');
+    if (a2) { moveTo(atof(arg), atof(a2 + 1)); printPos(); }
+  } else if (!strcmp(cmd, "pos")) {
+    printPos();
+  } else if (!strcmp(cmd, "maxx")) {
+    maxX = curX(); Serial.print(">> right limit maxX = "); Serial.println(maxX, 1);
+  } else if (!strcmp(cmd, "maxy")) {
+    maxY = curY(); Serial.print(">> bottom limit maxY = "); Serial.println(maxY, 1);
+  } else if (!strcmp(cmd, "max")) {
+    runMaxSquare();
+  } else if (!strcmp(cmd, "square")) {
+    float d = arg ? atof(arg) : 50;
+    float dx[4] = {d, 0, -d, 0}, dy[4] = {0, d, 0, -d};
+    for (int i = 0; i < 4; i++) if (!moveBy(dx[i], dy[i])) break;
+    printPos();
+  } else if (!strcmp(cmd, "margin") && arg) {
+    MARGIN = atof(arg); Serial.print(">> margin = "); Serial.println(MARGIN, 1);
+  } else if (!strcmp(cmd, "speed") && arg) {
+    CRUISE_INTERVAL_US = atol(arg); Serial.print(">> speed interval = "); Serial.println((float)CRUISE_INTERVAL_US, 0);
+  } else if (!strcmp(cmd, "spm") && arg) {
+    float x = curX(), y = curY();
+    STEPS_PER_MM = atof(arg);
+    mmToSteps(x, y, posA, posB);          // keep the same mm position
+    Serial.print(">> STEPS_PER_MM = "); Serial.println(STEPS_PER_MM, 3);
+  } else if (!strcmp(cmd, "s")) {
+    Serial.println(">> (not moving)");
+  } else {
+    help();
+  }
 }
 
 void setup() {
   pinMode(A_STEP, OUTPUT); pinMode(A_DIR, OUTPUT);
   pinMode(B_STEP, OUTPUT); pinMode(B_DIR, OUTPUT);
-  pinMode(LED_GREEN, OUTPUT); pinMode(LED_YELLOW, OUTPUT);
-  pinMode(BUZZER_PIN, OUTPUT);
-  buzzerWrite(false);
-
+  pinMode(LED_YELLOW, OUTPUT); pinMode(LED_GREEN, OUTPUT); pinMode(BUZZER_PIN, OUTPUT);
   Serial.begin(115200);
-  delay(300);
-  Serial.println("Smart Desk gantry (ESP32-S3). Carriage must be at home (0,0) now.");
-  startWifi();
-  Serial.println("Ready. Commands: T,x,y  H  S");
+  delay(500);
+  Serial.println();
+  Serial.println("=== LIMITS TEST ===");
+  Serial.println("Push the carriage into the TOP-LEFT corner, then type h.");
+  help();
 }
 
 void loop() {
-  serviceMotor(A_STEP, A_DIR, posA, tgtA, startA, lastStepA, lastDirA);
-  serviceMotor(B_STEP, B_DIR, posB, tgtB, startB, lastStepB, lastDirB);
-
-  unsigned long ms = millis();
-  bool moving = (posA != tgtA) || (posB != tgtB);
-  if (moving) {
-    state = "MOVING";
-    arrived = false;
-  } else if (wasMoving) {
-    state = "ARRIVED";
-    arrived = true;
-    beep(1);
-  }
-  wasMoving = moving;
-
-  bool link = lastMsgMs != 0 && ms - lastMsgMs < 2000;
-  digitalWrite(LED_YELLOW, moving ? HIGH : LOW);
-  digitalWrite(LED_GREEN, arrived ? HIGH : LOW);
-  serviceBuzzer(ms);
-
-  pollSerial();
-  if (wifiOk) pollUdp();
-
-  if (ms - lastStatusMs >= 200) {
-    lastStatusMs = ms;
-    float x, y;
-    stepsToMm(posA, posB, x, y);
-    char xs[16], ys[16], out[64];
-    fmt1(x, xs); fmt1(y, ys);
-    snprintf(out, sizeof(out), "P,%s,%s,%s,%s", xs, ys, state, link ? "LINK" : "NOLINK");
-    sendLine(out);
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (len > 0) { buf[len] = 0; len = 0; handle(buf); }
+    } else if (len < (int)sizeof(buf) - 1) {
+      buf[len++] = c;
+    }
   }
 }
-
-/* ======================= CALIBRATION (do once) =======================
- Use the Python window keys (or type in the Serial Monitor), watching the carriage
- FROM ABOVE, like the camera sees it:
-
- 1) Push the carriage to the corner that is TOP-LEFT in tile 6 (marker corner), press h.
- 2) Press 2  (target 100,0)  -> carriage should move RIGHT only.
-      moves up/down instead     -> set INVERT_B = true, re-upload, retry
-      moves LEFT                -> flip both INVERT_A and INVERT_B
- 3) Press 3  (target 0,100)  -> carriage should move DOWN (toward bottom of the image).
-      moves UP                  -> set SWAP_AB = true
- 4) Distance: from home press 2, measure how far it really moved (d mm):
-      STEPS_PER_MM = STEPS_PER_MM * 100 / d
- 5) Press 1 to go back home, 4 for the center.
- ===================================================================== */
