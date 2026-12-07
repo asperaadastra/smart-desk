@@ -45,16 +45,21 @@ const bool BUZZER_LOW_TRIGGER = false; // 3-pin module that beeps when S is LOW 
                                        // and goes quiet on arrival) -> set true
 
 // ===================== MOTION =====================
-float STEPS_PER_MM = 2.75;                // calibrated with the 5 cm square test
+// Microstepping: 1 = MS1-MS3 unconnected (full step, how it's wired now).
+// For even smoother motion wire MS1, MS2, MS3 of BOTH drivers to 3.3V and set 16 -
+// steps/mm and speeds scale automatically, nothing else to change.
+const int MICROSTEPS = 1;
+float STEPS_PER_MM = 2.75 * MICROSTEPS;   // 2.75 = calibrated with the 5 cm square test
 // Limits: OFF. You set the reach by hand with the teach points in smart_desk.py, and Python
 // never sends auto targets outside them. Set USE_LIMITS true to add hard limits here again.
 const bool USE_LIMITS = false;
 const float TRAVEL_X_MM = 104.4;
 const float TRAVEL_Y_MM = 105.8;
-// Speed (bigger number = slower). Steppers are stronger at low speed.
-const unsigned long CRUISE_INTERVAL_US = 8000;   // time between steps at full speed (125 steps/s, ~45 mm/s)
-const unsigned long START_INTERVAL_US  = 25000;  // slower when starting / stopping (no jerk)
-const long RAMP_STEPS = 40;                      // steps used to speed up / slow down
+// Speed in FULL steps per second (bigger = faster). 2.75 steps = 1 mm.
+// If it clicks / the belt slips: lower MAX_SPEED_FULL or ACCEL_FULL a bit.
+const float MAX_SPEED_FULL   = 250;  // top speed   (~90 mm/s, was ~45)
+const float START_SPEED_FULL = 80;   // start/stop speed (no jerk)
+const float ACCEL_FULL       = 600;  // how fast it speeds up / slows down (steps/s^2)
 const float DEADBAND_MM = 3.0;            // ignore target changes smaller than this
 
 // Direction fixes (see calibration at the bottom of the file)
@@ -69,9 +74,6 @@ IPAddress peerIp;
 uint16_t peerPort = 0;
 
 long posA = 0, posB = 0, tgtA = 0, tgtB = 0;
-long startA = 0, startB = 0;
-int lastDirA = -1, lastDirB = -1;
-unsigned long lastStepA = 0, lastStepB = 0;
 float targetX = 0, targetY = 0;
 bool wasMoving = false;
 bool arrived = false;                  // charger is sitting under the device
@@ -103,6 +105,67 @@ void stepsToMm(long a, long b, float &x, float &y) {
 
 void fmt1(float v, char *out);
 
+// ---------- smooth coordinated motion ----------
+// Both motors start and stop together (straight lines) with a constant-acceleration ramp.
+const float V_MAX   = MAX_SPEED_FULL   * MICROSTEPS;   // steps/s
+const float V_START = START_SPEED_FULL * MICROSTEPS;
+const float ACCEL   = ACCEL_FULL       * MICROSTEPS;   // steps/s^2
+
+long nLead = 0, nDone = 0, dAabs = 0, dBabs = 0, errA = 0, errB = 0;
+int dirA = 1, dirB = 1;
+float speedNow = 0;            // current speed of the motor that moves most (steps/s)
+unsigned long lastStepUs = 0;
+bool motionActive = false;
+
+void planMove() {
+  long dA = tgtA - posA, dB = tgtB - posB;
+  int newDirA = (dA >= 0) ? 1 : -1, newDirB = (dB >= 0) ? 1 : -1;
+  bool reversing = motionActive &&
+      ((dAabs > 0 && dA != 0 && newDirA != dirA) || (dBabs > 0 && dB != 0 && newDirB != dirB));
+  dAabs = labs(dA); dBabs = labs(dB);
+  nLead = (dAabs > dBabs) ? dAabs : dBabs;
+  nDone = 0; errA = 0; errB = 0;
+  dirA = newDirA; dirB = newDirB;
+  digitalWrite(A_DIR, dirA > 0 ? HIGH : LOW);
+  digitalWrite(B_DIR, dirB > 0 ? HIGH : LOW);
+  delayMicroseconds(5);                       // A4988 needs DIR set before STEP
+  if (!motionActive || reversing) speedNow = V_START;   // new target on the way: keep speed
+  motionActive = nLead > 0;
+}
+
+void stopMotion() {
+  tgtA = posA; tgtB = posB;
+  motionActive = false;
+  dAabs = dBabs = 0;
+}
+
+// called every loop: one step "tick" when it's time, both motors in sync
+void serviceMotion() {
+  if (!motionActive) return;
+  unsigned long now = micros();
+  if (now - lastStepUs < (unsigned long)(1000000.0f / speedNow)) return;
+  lastStepUs = now;
+  bool sa = false, sb = false;
+  errA += dAabs; if (2 * errA >= nLead) { errA -= nLead; sa = true; }
+  errB += dBabs; if (2 * errB >= nLead) { errB -= nLead; sb = true; }
+  if (sa) digitalWrite(A_STEP, HIGH);
+  if (sb) digitalWrite(B_STEP, HIGH);
+  delayMicroseconds(3);
+  if (sa) { digitalWrite(A_STEP, LOW); posA += dirA; }
+  if (sb) { digitalWrite(B_STEP, LOW); posB += dirB; }
+  nDone++;
+  long left = nLead - nDone;
+  if (left <= 0) {
+    motionActive = false;
+    if (posA != tgtA || posB != tgtB) planMove();   // safety: finish any leftover step
+    return;
+  }
+  // v^2 changes by 2*a per step: speed up, cruise, then slow down in time to stop
+  float stopSteps = (speedNow * speedNow - V_START * V_START) / (2 * ACCEL);
+  if (left <= stopSteps) speedNow = sqrtf(fmaxf(speedNow * speedNow - 2 * ACCEL, V_START * V_START));
+  else if (speedNow < V_MAX) speedNow = fminf(sqrtf(speedNow * speedNow + 2 * ACCEL), V_MAX);
+}
+
 void setTarget(float x, float y) {
   float cx = USE_LIMITS ? constrain(x, 0.0f, TRAVEL_X_MM) : x;
   float cy = USE_LIMITS ? constrain(y, 0.0f, TRAVEL_Y_MM) : y;
@@ -115,30 +178,7 @@ void setTarget(float x, float y) {
   x = cx; y = cy;
   targetX = x; targetY = y;
   mmToSteps(x, y, tgtA, tgtB);
-  startA = posA; startB = posB;
-}
-
-// one non-blocking step for one motor if it's time (with start/stop ramp)
-void serviceMotor(int stepPin, int dirPin, long &pos, long tgt, long start,
-                  unsigned long &last, int &lastDir) {
-  if (pos == tgt) return;
-  long done = labs(pos - start), left = labs(tgt - pos);
-  long r = (done < left) ? done : left;
-  unsigned long interval = (r >= RAMP_STEPS) ? CRUISE_INTERVAL_US
-      : START_INTERVAL_US - (START_INTERVAL_US - CRUISE_INTERVAL_US) * r / RAMP_STEPS;
-  unsigned long now = micros();
-  if (now - last < interval) return;
-  int dir = (tgt > pos) ? 1 : 0;
-  if (dir != lastDir) {
-    digitalWrite(dirPin, dir ? HIGH : LOW);
-    delayMicroseconds(5);                  // A4988 needs DIR set before STEP
-    lastDir = dir;
-  }
-  digitalWrite(stepPin, HIGH);
-  delayMicroseconds(3);
-  digitalWrite(stepPin, LOW);
-  pos += dir ? 1 : -1;
-  last = now;
+  planMove();
 }
 
 // ---------- buzzer (non-blocking) ----------
@@ -214,11 +254,12 @@ void handleLine(char *line, bool fromWifi) {
     arrived = false;
     if (state[0] == 'A') state = "IDLE";
   } else if (cmd == 'H') {
-    posA = posB = tgtA = tgtB = startA = startB = 0;
+    stopMotion();
+    posA = posB = tgtA = tgtB = 0;
     targetX = targetY = 0;
     sendLine("OK,HOME");
   } else if (cmd == 'S') {
-    tgtA = startA = posA; tgtB = startB = posB;
+    stopMotion();
     stepsToMm(posA, posB, targetX, targetY);
     sendLine("OK,STOP");
   }
@@ -299,8 +340,7 @@ void setup() {
 }
 
 void loop() {
-  serviceMotor(A_STEP, A_DIR, posA, tgtA, startA, lastStepA, lastDirA);
-  serviceMotor(B_STEP, B_DIR, posB, tgtB, startB, lastStepB, lastDirB);
+  serviceMotion();
 
   unsigned long ms = millis();
   bool moving = (posA != tgtA) || (posB != tgtB);
