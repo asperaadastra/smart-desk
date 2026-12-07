@@ -27,7 +27,7 @@ CAMERA_SKIP = ("facetime", "iphone", "droidcam", "desk view", "continuity", "obs
 CAMERA_RES = (1280, 720)         # asked from the webcam; it falls back if it can't
 
 # =================== ESP32 LINK ===================
-LINK = "wifi"                    # "wifi" (ESP32 network "SmartDesk") or "serial" (USB cable)
+LINK = "serial"                    # "wifi" (ESP32 network "SmartDesk") or "serial" (USB cable)
 ESP_IP = "192.168.4.1"           # Wi-Fi: ESP32's own network "SmartDesk" uses 192.168.4.1
 ESP_PORT = 4210
 SERIAL_PORT = None               # None = auto-find the ESP32 USB port
