@@ -2,7 +2,7 @@
 // Board: ESP32-S3-N16R8 (Arduino IDE: "ESP32S3 Dev Module") + 2x A4988 (HW-134A)
 //
 // Commands come in over USB serial (115200) AND Wi-Fi UDP (port 4210):
-//   T,x,y,s   target in gantry mm, s = 1 if the object is still (move) / 0 (wait)
+//   T,x,y,s   target in gantry mm, s = 1 object is still (move) / 0 (wait) / 2 manual exact move
 //   N         no object (heartbeat)
 //   H         "carriage is at home now" -> position = (0,0)
 //   S         stop where you are
@@ -46,14 +46,15 @@ const bool BUZZER_LOW_TRIGGER = false; // 3-pin module that beeps when S is LOW 
 
 // ===================== MOTION =====================
 float STEPS_PER_MM = 2.75;                // calibrated with the 5 cm square test
-// HARD LIMITS measured with smart_desk_limits.ino - the carriage never goes past these.
-// Must match GANTRY_TRAVEL_MM in smart_desk.py.
+// Limits: OFF. You set the reach by hand with the teach points in smart_desk.py, and Python
+// never sends auto targets outside them. Set USE_LIMITS true to add hard limits here again.
+const bool USE_LIMITS = false;
 const float TRAVEL_X_MM = 104.4;
 const float TRAVEL_Y_MM = 105.8;
 // Speed (bigger number = slower). Steppers are stronger at low speed.
-const unsigned long CRUISE_INTERVAL_US = 40000;  // time between steps at full speed (25 steps/s)
-const unsigned long START_INTERVAL_US  = 60000;  // slower when starting / stopping
-const long RAMP_STEPS = 20;                      // steps used to speed up / slow down
+const unsigned long CRUISE_INTERVAL_US = 8000;   // time between steps at full speed (125 steps/s, ~45 mm/s)
+const unsigned long START_INTERVAL_US  = 25000;  // slower when starting / stopping (no jerk)
+const long RAMP_STEPS = 40;                      // steps used to speed up / slow down
 const float DEADBAND_MM = 3.0;            // ignore target changes smaller than this
 
 // Direction fixes (see calibration at the bottom of the file)
@@ -103,8 +104,8 @@ void stepsToMm(long a, long b, float &x, float &y) {
 void fmt1(float v, char *out);
 
 void setTarget(float x, float y) {
-  float cx = constrain(x, 0.0f, TRAVEL_X_MM);
-  float cy = constrain(y, 0.0f, TRAVEL_Y_MM);
+  float cx = USE_LIMITS ? constrain(x, 0.0f, TRAVEL_X_MM) : x;
+  float cy = USE_LIMITS ? constrain(y, 0.0f, TRAVEL_Y_MM) : y;
   if (cx != x || cy != y) {              // asked to go outside the limits -> stop at the edge
     char a[16], b[16], c[16], d[16], msg[80];
     fmt1(x, a); fmt1(y, b); fmt1(cx, c); fmt1(cy, d);
@@ -204,7 +205,9 @@ void handleLine(char *line, bool fromWifi) {
     float y = atof(p + 1);
     p = strchr(p + 1, ',');
     int stable = p ? atoi(p + 1) : 1;      // typed by hand without s -> move
-    if (stable && (fabs(x - targetX) > DEADBAND_MM || fabs(y - targetY) > DEADBAND_MM)) {
+    // s = 2: manual move from the PC (arrow keys / teach) -> exact, no deadband
+    float band = (stable == 2) ? 0.05f : DEADBAND_MM;
+    if (stable && (fabs(x - targetX) > band || fabs(y - targetY) > band)) {
       setTarget(x, y);
     }
   } else if (cmd == 'N') {              // device taken away -> green off

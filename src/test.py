@@ -7,7 +7,7 @@ Smart Desk - vision + IoT link
 Keys (click the window first):
   b = lock workspace + capture empty-desk background     r = reset
   h = tell ESP32 "carriage is at home (0,0) now"           s = stop + pause sending targets
-  1-4 = manual test targets                                a = back to auto mode
+  1-4 = go to taught point 1-4                             a = back to auto mode
   arrow keys / I J K L = move the charger by hand (I up, K down, J left, L right)
   - / = = smaller / bigger steps (1, 5, 10, 20 mm)
   t = TEACH calibration: move the charger to 4 spread-out spots by hand; at each one put the
@@ -32,7 +32,7 @@ import numpy as np
 CAMERA_SOURCE = "auto"
 CAMERA_SKIP = ("facetime", "iphone", "droidcam", "desk view", "continuity", "obs", "camo")
 CAMERA_RES = (1280, 720)         # asked from the webcam; it falls back if it can't
-
+ 
 # =================== ESP32 LINK ===================
 LINK = "serial"                    # "wifi" (ESP32 network "SmartDesk") or "serial" (USB cable)
 ESP_IP = "192.168.4.1"           # Wi-Fi: ESP32's own network "SmartDesk" uses 192.168.4.1
@@ -48,7 +48,8 @@ PRINT_TRAFFIC = True             # print every TX/RX line in the terminal
 # WORKSPACE_MM = distance between the INNER corners of the markers (the corner of each
 # marker pointing to the middle of the desk). MEASURE IT on the real desk.
 CORNER_MODE = "aruco"            # "aruco" = printed markers, "squares" = 4 black squares
-# Real gantry limits, measured with smart_desk_limits.ino. The charger can NEVER go past these.
+# Rough reach, ONLY used before calibration (purple box guess). After the teach (t), the
+# 4 points you set by hand ARE the limits: auto mode never goes outside them.
 GANTRY_TRAVEL_MM = (104.4, 105.8)
 # Distance between the INNER marker corners: (left-right, top-bottom) as the camera sees it.
 WORKSPACE_MM = (205, 200)        # <-- 20.5 x 20 cm marker box
@@ -79,14 +80,11 @@ GANTRY_FLIP_X = False
 GANTRY_FLIP_Y = False
 STABLE_SEC = 1.0                 # object must stay still this long ...
 STABLE_MM = 5.0                  # ... within this many mm before the gantry moves
-TEST_TARGETS = {ord("1"): (0, 0), ord("2"): (GANTRY_TRAVEL_MM[0], 0), ord("3"): (0, GANTRY_TRAVEL_MM[1]),
-                ord("4"): (GANTRY_TRAVEL_MM[0] / 2, GANTRY_TRAVEL_MM[1] / 2)}   # home, right, bottom, center
+TEST_KEYS = (ord("1"), ord("2"), ord("3"), ord("4"))   # go to taught point 1-4 (1 = home before teach)
 
 # Camera -> gantry calibration (press t). When it exists it replaces REACH_ORIGIN_MM and
 # the GANTRY_FLIP settings: the 4 taught corners give the exact mapping.
 CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gantry_calib.json")
-REACH_CORNERS = [(0.0, 0.0), (GANTRY_TRAVEL_MM[0], 0.0),
-                 (GANTRY_TRAVEL_MM[0], GANTRY_TRAVEL_MM[1]), (0.0, GANTRY_TRAVEL_MM[1])]
 JOG_STEPS = (1.0, 5.0, 10.0, 20.0)  # mm per key press, change with - and =
 JOG_KEYS = {ord("i"): (0, -1), ord("k"): (0, 1), ord("j"): (-1, 0), ord("l"): (1, 0)}
 ARROW_KEYS = {63232: (0, -1), 63233: (0, 1), 63234: (-1, 0), 63235: (1, 0),          # macOS
@@ -353,18 +351,22 @@ def ws_to_gantry(x_mm, y_mm):
 
 
 # ------------------------------------------------------------------ calibration
-CALIB = {"H": None, "Hinv": None, "px": None}
+CALIB = {"H": None, "Hinv": None, "px": None, "mm": None, "box": None}
 
 
 def set_calib(px, mm):
     CALIB["H"] = cv2.getPerspectiveTransform(np.float32(px), np.float32(mm))
     CALIB["Hinv"] = np.linalg.inv(CALIB["H"])
-    CALIB["px"] = np.float32(px)
+    CALIB["px"], CALIB["mm"] = np.float32(px), [tuple(map(float, p)) for p in mm]
+    # safe box = inside all 4 taught points (2nd smallest .. 2nd largest x and y)
+    xs, ys = sorted(p[0] for p in CALIB["mm"]), sorted(p[1] for p in CALIB["mm"])
+    CALIB["box"] = (xs[1], ys[1], xs[2], ys[2])
+    print(f"Charger area (from your points): x {xs[1]:.1f}..{xs[2]:.1f} mm, y {ys[1]:.1f}..{ys[2]:.1f} mm")
 
 
 def save_calib(px, mm):
     data = {"px": np.float32(px).tolist(), "mm": np.float32(mm).tolist(),
-            "warp": [WARP_W, WARP_H], "workspace": list(WORKSPACE_MM), "travel": list(GANTRY_TRAVEL_MM)}
+            "warp": [WARP_W, WARP_H], "workspace": list(WORKSPACE_MM)}
     with open(CALIB_FILE, "w") as f:
         json.dump(data, f, indent=1)
     print("Calibration saved to", CALIB_FILE)
@@ -380,9 +382,8 @@ def load_calib():
     except Exception as e:
         print("Could not read calibration:", e)
         return
-    if d.get("warp") != [WARP_W, WARP_H] or d.get("workspace") != list(WORKSPACE_MM) \
-            or d.get("travel") != list(GANTRY_TRAVEL_MM):
-        print("Calibration was made with other WORKSPACE_MM / GANTRY_TRAVEL_MM -> ignored, press t to redo.")
+    if d.get("warp") != [WARP_W, WARP_H] or d.get("workspace") != list(WORKSPACE_MM):
+        print("Calibration was made with another WORKSPACE_MM -> ignored, press t to redo.")
         return
     set_calib(d["px"], d["mm"])
     print("Loaded camera -> gantry calibration.")
@@ -394,19 +395,21 @@ def px_to_gantry(u, v):
         return ws_to_gantry(u * MM_PER_PX, v * MM_PER_PX)
     gx, gy = cv2.perspectiveTransform(np.float32([[[u, v]]]), CALIB["H"])[0][0]
     gx, gy = float(gx), float(gy)
-    reachable = 0 <= gx <= GANTRY_TRAVEL_MM[0] and 0 <= gy <= GANTRY_TRAVEL_MM[1]
-    gx = min(max(gx, 0), GANTRY_TRAVEL_MM[0])
-    gy = min(max(gy, 0), GANTRY_TRAVEL_MM[1])
-    return gx, gy, reachable
+    x0, y0, x1, y1 = CALIB["box"]
+    reachable = x0 <= gx <= x1 and y0 <= gy <= y1
+    return min(max(gx, x0), x1), min(max(gy, y0), y1), reachable
 
 
 def draw_travel_area(img):
-    if CALIB["Hinv"] is not None:                    # real reach from the taught corners
-        poly = cv2.perspectiveTransform(np.float32([REACH_CORNERS]), CALIB["Hinv"])[0]
-        cv2.polylines(img, [poly.astype(int)], True, (255, 0, 255), 2)
-        x0, y0 = poly[0].astype(int)
-        cv2.circle(img, (int(x0), int(y0)), 7, (255, 0, 255), -1)
-        cv2.putText(img, "charger reach (0,0)", (int(x0) + 8, int(y0) + 25), FONT, 0.7, (255, 0, 255), 2)
+    if CALIB["Hinv"] is not None:                    # real reach = your taught points
+        x0, y0, x1, y1 = CALIB["box"]
+        box = cv2.perspectiveTransform(np.float32([[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]), CALIB["Hinv"])[0]
+        cv2.polylines(img, [box.astype(int)], True, (255, 0, 255), 2)
+        for k, p in enumerate(CALIB["px"]):
+            cv2.circle(img, (int(p[0]), int(p[1])), 7, (255, 0, 255), -1)
+            cv2.putText(img, str(k + 1), (int(p[0]) + 8, int(p[1]) - 8), FONT, 0.7, (255, 0, 255), 2)
+        bx, by = box[0].astype(int)
+        cv2.putText(img, "charger reach", (int(bx) + 8, int(by) + 25), FONT, 0.7, (255, 0, 255), 2)
         return
     x0, y0 = (int(v / MM_PER_PX) for v in GANTRY_ORIGIN_MM)
     x1 = int((GANTRY_ORIGIN_MM[0] + GANTRY_TRAVEL_MM[0]) / MM_PER_PX)
@@ -446,7 +449,7 @@ def esp_position(link):
 def points_spread_ok(mm):
     """The 4 taught points must be spread out (not in a line, not all close together)."""
     hull = cv2.convexHull(np.float32(mm))
-    return len(hull) == 4 and cv2.contourArea(hull) > 0.2 * GANTRY_TRAVEL_MM[0] * GANTRY_TRAVEL_MM[1]
+    return len(hull) == 4 and cv2.contourArea(hull) > 2500           # at least ~5 x 5 cm
 
 
 def carriage_at(link, tx, ty, tol=1.5):
@@ -695,7 +698,7 @@ def main():
                     link.send("N")
                 elif manual is not None:
                     link.send(f"T,{manual[0]:.1f},{manual[1]:.1f},2")     # 2 = exact, no deadband
-                elif target is not None:
+                elif target is not None and CALIB["H"] is not None:   # auto only after teach
                     link.send(f"T,{target[0]:.1f},{target[1]:.1f},{int(stable)}")
                 else:
                     link.send("N")
@@ -746,7 +749,9 @@ def main():
 
             warp_t = warp if warp is not None else blank("no workspace found")
             mode = (f"TEACH {len(teach['px']) + 1}/4" if teach is not None else
-                    "PAUSED - press a" if paused else f"MANUAL {manual}" if manual is not None
+                    "NOT CALIBRATED - press t" if CALIB["H"] is None and manual is None else
+                    "PAUSED - press a" if paused else
+                    f"MANUAL ({manual[0]:.0f}, {manual[1]:.0f})" if manual is not None
                     else "AUTO, target stable" if stable else "AUTO")
             row1 = [tile(frame, "1. Camera feed"),
                     tile(overlay, "2. Corners " + ("(LOCKED)" if locked else "(live)")),
@@ -759,11 +764,10 @@ def main():
             kx = cv2.waitKeyEx(1)
             key = kx & 0xFF
             jog = ARROW_KEYS.get(kx) or (JOG_KEYS.get(key) if 0 <= kx < 256 else None)
-            if jog is not None:                       # manual move, clamped to the limits
+            if jog is not None:                       # manual move, NO limits - watch the rails!
                 base = manual if manual is not None else (esp_position(link) or (0.0, 0.0))
                 step = JOG_STEPS[jog_i]
-                manual = (min(max(base[0] + jog[0] * step, 0.0), GANTRY_TRAVEL_MM[0]),
-                          min(max(base[1] + jog[1] * step, 0.0), GANTRY_TRAVEL_MM[1]))
+                manual = (base[0] + jog[0] * step, base[1] + jog[1] * step)
                 paused = False
                 print(f"Charger -> ({manual[0]:.1f}, {manual[1]:.1f}) mm")
                 continue
@@ -793,9 +797,16 @@ def main():
                 manual, paused = None, True
                 link.send("S")
                 print("Stopped. Press a for auto.")
-            elif key in TEST_TARGETS:
-                manual, paused = TEST_TARGETS[key], False
-                print(f"Manual test target {manual}")
+            elif key in TEST_KEYS:
+                k = TEST_KEYS.index(key)
+                if CALIB["mm"] is not None:
+                    manual, paused = CALIB["mm"][k], False
+                    print(f"Go to taught point {k + 1}: {manual}")
+                elif k == 0:
+                    manual, paused = (0.0, 0.0), False
+                    print("Go home (0,0)")
+                else:
+                    print("Teach first (t) - then 1-4 go to your 4 points.")
             elif key == ord("a"):
                 manual, paused, teach = None, False, None
                 print("Auto mode")
